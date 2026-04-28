@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram Multi-Service SaaS Bot – Single File Production – Auto Encryption Enabled"""
+"""Telegram Multi-Service SaaS Bot – No Encryption – Plain Text Tokens"""
 
 import os, sys, asyncio, logging
 from datetime import datetime
@@ -13,9 +13,8 @@ from pyrogram.types import (
 )
 from pyrogram.errors import FloodWait
 from motor.motor_asyncio import AsyncIOMotorClient
-from cryptography.fernet import Fernet
 
-# Load environment variables
+# Load environment
 dotenv.load_dotenv()
 
 # ---------- CONFIG ----------
@@ -24,21 +23,6 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 MONGO_URI = os.environ["MONGO_URI"]
 OWNER_ID = int(os.environ["OWNER_ID"])
-LOG_CHANNEL = int(os.environ.get("LOG_CHANNEL", 0))
-ENCRYPTION_KEY = os.environ["ENCRYPTION_KEY"]  # Must be a valid Fernet key
-
-# ---------- ENCRYPTION SETUP (Auto validation) ----------
-try:
-    cipher = Fernet(ENCRYPTION_KEY.encode())
-except Exception:
-    print("❌ Invalid ENCRYPTION_KEY! Please set a valid Fernet key.")
-    sys.exit(1)
-
-def encrypt(token: str) -> str:
-    return cipher.encrypt(token.encode()).decode()
-
-def decrypt(enc_token: str) -> str:
-    return cipher.decrypt(enc_token.encode()).decode()
 
 # ---------- LOGGING ----------
 logging.basicConfig(
@@ -63,7 +47,6 @@ admin_logs = db.admin_logs
 
 # ---------- UI HELPERS ----------
 def dark_menu(title: str, buttons: list, footer: str = None) -> InlineKeyboardMarkup:
-    """Create premium dark inline keyboard."""
     kb = []
     for row in buttons:
         kb.append([InlineKeyboardButton(text, callback_data=cb) for text, cb in row])
@@ -79,10 +62,9 @@ def mix_ui(eng_text: str, beng_text: str = "") -> str:
 # ---------- BOT POOL (Clone Manager) ----------
 class BotPool:
     def __init__(self):
-        self.clients: Dict[int, Client] = {}  # bot_id -> Client
+        self.clients: Dict[int, Client] = {}
 
     async def start_all(self):
-        """Load and start all connected bots from database."""
         async for bot_doc in bots.find({"is_active": True}):
             await self.start_bot(bot_doc)
         asyncio.create_task(self.health_monitor())
@@ -94,7 +76,8 @@ class BotPool:
                 await self.stop_bot(bot_id)
             except Exception:
                 pass
-        token = decrypt(bot_doc["encrypted_token"])
+        # Token is stored in plain text – no encryption
+        token = bot_doc["token"]
         client = Client(
             f"clone_{bot_id}",
             api_id=API_ID,
@@ -114,7 +97,6 @@ class BotPool:
             await client.stop()
 
     async def register_clone_handlers(self, client: Client, bot_doc: dict):
-        """Attach auto‑approve, start, and user collection to clone bot."""
         @client.on_chat_join_request()
         async def auto_approve_clone(_, chat_join_request: ChatJoinRequest):
             channel_id = chat_join_request.chat.id
@@ -277,13 +259,12 @@ async def add_bot_cmd(_, message: Message):
     if exist:
         return await message.reply("⚠️ This bot is already connected by you.")
 
-    # Encrypt token and store
-    enc_token = encrypt(token)
+    # Store token as plain text (NO ENCRYPTION)
     bot_doc = {
         "bot_id": me.id,
         "bot_username": me.username,
         "owner_id": message.from_user.id,
-        "encrypted_token": enc_token,
+        "token": token,               # plain text
         "is_active": True,
         "added_at": datetime.utcnow()
     }
@@ -308,7 +289,6 @@ async def handle_forward(_, message: Message):
         chat = message.forward_from_chat
         user_id = message.from_user.id
 
-        # Check bot admin rights
         try:
             bot_member = await app.get_chat_member(chat.id, "me")
         except Exception:
@@ -316,12 +296,10 @@ async def handle_forward(_, message: Message):
         if not bot_member.can_manage_chat or not bot_member.can_invite_users:
             return await message.reply("❌ Bot needs 'Manage Chat' & 'Invite Users' permissions.")
 
-        # Check user admin rights
         user_member = await app.get_chat_member(chat.id, user_id)
         if user_member.status not in ("creator", "administrator"):
             return await message.reply("❌ You must be admin of the channel.")
 
-        # Save channel
         await channels.update_one(
             {"channel_id": chat.id, "owner_id": user_id},
             {"$set": {
@@ -366,20 +344,11 @@ async def toggle_approve(_, message: Message):
 
 # ---------- MAIN ENTRY POINT ----------
 async def main():
-    # Validate encryption key (already done at module level, but double-check)
-    if not ENCRYPTION_KEY:
-        logger.critical("ENCRYPTION_KEY not set! Exiting.")
-        sys.exit(1)
-
     await app.start()
     logger.info("Main bot started.")
-
     await bot_pool.start_all()
     logger.info("All clone bots loaded.")
-
     await idle()
-
-    # Cleanup
     for client in bot_pool.clients.values():
         await client.stop()
     await app.stop()
