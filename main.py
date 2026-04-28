@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram Multi-Service SaaS Bot – No Encryption – Plain Text Tokens"""
+"""Telegram SaaS Bot – No Encryption – Web Service with Port Binding"""
 
 import os, sys, asyncio, logging
 from datetime import datetime
@@ -13,6 +13,7 @@ from pyrogram.types import (
 )
 from pyrogram.errors import FloodWait
 from motor.motor_asyncio import AsyncIOMotorClient
+from aiohttp import web
 
 # Load environment
 dotenv.load_dotenv()
@@ -23,6 +24,7 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 MONGO_URI = os.environ["MONGO_URI"]
 OWNER_ID = int(os.environ["OWNER_ID"])
+PORT = int(os.environ.get("PORT", 8080))   # Render sets PORT automatically
 
 # ---------- LOGGING ----------
 logging.basicConfig(
@@ -35,7 +37,6 @@ logger = logging.getLogger("SaaS-Bot")
 db_client = AsyncIOMotorClient(MONGO_URI)
 db = db_client["telegram_saas"]
 
-# Collections
 users = db.users
 bots = db.connected_bots
 channels = db.connected_channels
@@ -59,7 +60,7 @@ def mix_ui(eng_text: str, beng_text: str = "") -> str:
         return f"✨ {beng_text}\n━━━━━━━━━━\n{eng_text}"
     return eng_text
 
-# ---------- BOT POOL (Clone Manager) ----------
+# ---------- BOT POOL ----------
 class BotPool:
     def __init__(self):
         self.clients: Dict[int, Client] = {}
@@ -76,7 +77,6 @@ class BotPool:
                 await self.stop_bot(bot_id)
             except Exception:
                 pass
-        # Token is stored in plain text – no encryption
         token = bot_doc["token"]
         client = Client(
             f"clone_{bot_id}",
@@ -144,7 +144,7 @@ class BotPool:
 
 bot_pool = BotPool()
 
-# ---------- USER COLLECTION HELPERS ----------
+# ---------- USER COLLECTION ----------
 async def save_user(user, channel_id: int = None, bot_id: int = None):
     await users.update_one(
         {"user_id": user.id},
@@ -245,7 +245,6 @@ async def add_bot_cmd(_, message: Message):
         return await message.reply("Usage: `/addbot 12345:ABC...`")
     token = parts[1]
 
-    # Validate token
     test = Client("test", api_id=API_ID, api_hash=API_HASH, bot_token=token, in_memory=True)
     try:
         await test.start()
@@ -254,23 +253,20 @@ async def add_bot_cmd(_, message: Message):
     except Exception as e:
         return await message.reply(f"❌ Invalid token or error: {e}")
 
-    # Check duplicate
     exist = await bots.find_one({"bot_id": me.id, "owner_id": message.from_user.id})
     if exist:
         return await message.reply("⚠️ This bot is already connected by you.")
 
-    # Store token as plain text (NO ENCRYPTION)
     bot_doc = {
         "bot_id": me.id,
         "bot_username": me.username,
         "owner_id": message.from_user.id,
-        "token": token,               # plain text
+        "token": token,
         "is_active": True,
         "added_at": datetime.utcnow()
     }
     await bots.insert_one(bot_doc)
     await bot_pool.start_bot(bot_doc)
-
     await message.reply(
         f"✅ Bot @{me.username} connected and started!\n"
         "It now auto‑approves join requests (if configured for channels)."
@@ -342,16 +338,41 @@ async def toggle_approve(_, message: Message):
         state = "enabled"
     await message.reply(f"⚡ Auto‑approve for channel `{ch_id}` is now **{state}**.")
 
-# ---------- MAIN ENTRY POINT ----------
+# ---------- SIMPLE WEB SERVER (for Render port binding) ----------
+async def health_check(request):
+    return web.Response(text="Bot is running", status=200)
+
+def start_web_server():
+    app_web = web.Application()
+    app_web.router.add_get("/", health_check)
+    runner = web.AppRunner(app_web)
+    return runner
+
+# ---------- MAIN ----------
 async def main():
+    # Start the web server in background
+    runner = start_web_server()
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info(f"Web server listening on port {PORT}")
+
+    # Start main bot
     await app.start()
     logger.info("Main bot started.")
+
+    # Start clone bots
     await bot_pool.start_all()
     logger.info("All clone bots loaded.")
+
+    # Keep running forever
     await idle()
+
+    # Cleanup
     for client in bot_pool.clients.values():
         await client.stop()
     await app.stop()
+    await runner.cleanup()
 
 if __name__ == "__main__":
     asyncio.run(main())
